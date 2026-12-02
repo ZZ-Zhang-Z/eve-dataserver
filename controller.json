@@ -26,6 +26,19 @@
       "env": { "EVE_RETENTION_HOURS": "120" }
     },
 
+    "publish": {
+      "enabled": true,
+      "desc": "生成供本地同步的增量包（snapshot + 事件日包 + 历史日包）",
+      "runner": "runners/publish_once.py",
+      "schedule": { "type": "interval", "minutes": 15, "align": true },
+      "skip_windows": [["18:55", "19:45"]],
+      "timeout_seconds": 300,
+      "guards": [
+        { "type": "resources", "min_free_mem_mb": 150, "min_free_disk_mb": 1024, "max_load_per_core": 2.0 }
+      ],
+      "env": { "EVE_RETENTION_HOURS": "120", "EVE_HISTORY_KEEP_DAYS": "7" }
+    },
+
     "history": {
       "enabled": true,
       "desc": "全量成交历史（15216 个 type，约 40 分钟）；维护窗后每小时重试，成功即停",

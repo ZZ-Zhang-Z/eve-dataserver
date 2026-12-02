@@ -59,7 +59,8 @@ cp config.collector.example.json config.json
 │   ├── jita_market_history_collector_async.py    成交历史
 │   └── item_sde_collector.py                     SDE 静态数据导入
 ├── scripts/
-│   └── aggregate_monthly_history.py   历史月度聚合与压缩
+│   ├── aggregate_monthly_history.py   历史月度聚合与压缩
+│   └── publish.py                     生成供本地同步的增量包
 ├── runners/                单轮封装（子进程入口，带退出码语义）
 ├── core/                   注册表、任务装配、上下文
 ├── plugins/                内置 executor / schedule / guard / hook
@@ -76,6 +77,7 @@ cp config.collector.example.json config.json
 | 任务 | 触发 | 超时 | 说明 |
 |---|---|---|---|
 | orders | 每 15 分钟，对齐整点/一刻/半点/三刻 | 600s | 跳过 18:55–19:45（EVE 维护窗），失败重试 2 次；变更事件保留 120 小时 |
+| publish | 每 15 分钟，对齐边界（排在 orders 之后） | 300s | 生成供本地同步的增量包；同样跳过 18:55–19:45 |
 | history | 每日 19:10 起，每小时一次（19:10–23:10） | 7200s | 15216 个 type，约 40 分钟；成功后当天不再重试 |
 | sde | 每周日 09:30 | 1800s | 95MB 下载，通常命中 ETag |
 | monthly | 每月 1 日 04:30 | 3600s | 依赖 history 最近一次成功 |
@@ -228,6 +230,43 @@ EVE_BASE_DIR=/home/admin/eve_helper python controller.py
 ```
 
 `paths.BASE_DIR` 会随之改变，`data/`、`logs/`、`config.json` 都在该目录下查找。
+
+## 本地同步（`data/publish/`）
+
+服务器不只写库，还每 15 分钟把数据切成**可直接合并的 SQLite 包**，放在
+`data/publish/`。本地分析脚本用 `tools/sync_from_server.py` 按需拉取，
+不需要开任何入站端口，也不需要数据库服务。
+
+```
+服务器 data/publish/                    本地
+  snapshot.db.gz          9.2MB   订单全量快照（每轮覆盖）
+  events-YYYY-MM-DD.db.gz 7~8MB   某一天的变更事件（次日定稿，之后不再变）
+  events-open.db.gz       3.4MB   当天滚动包（每轮覆盖）
+  history-YYYY-MM-DD.db.gz 0.3MB  某一天的成交历史（保留最近 7 天）
+  manifest.json                   行数 / 字节 / sha256 / 时间范围
+```
+
+本地：
+
+```bash
+.venv/Scripts/python.exe tools/sync_from_server.py --status   # 只看差多少
+.venv/Scripts/python.exe tools/sync_from_server.py            # 增量同步
+```
+
+三个设计取舍值得知道：
+
+1. **包内不带事件表的自增 `id`**。本地事件表有自己的 id 序列，带上会撞主键，
+   `INSERT OR IGNORE` 会把服务器数据静默丢掉。改用
+   `UNIQUE(snapshot_ts, order_id, event_type)` 保证幂等，所以包重复下载、
+   合并中断后重跑都不会产生脏数据——出错只需要再跑一次。
+2. **orders 是全量替换**（`DELETE` + `INSERT`），因为服务器主表本来就只有最新
+   一份快照。这样服务器上已消失的订单不会在本地留幽灵行。
+3. **默认不删本地过期事件**（`--prune-hours 0`）。本地库里有比服务器 120 小时
+   窗口更早的历史资产，自动按窗口裁剪会把它们删掉，且不可逆。
+
+日包只对「已经过去的日期」生成，且已存在就跳过——当天的数据还在增长，
+生成出来必然不完整，等次日才是定稿。这一点让重复发布不会重复压缩，稳态
+每轮只重压 snapshot 与当天包，约 2–4 秒。
 
 ## 部署清单（首次）
 
