@@ -97,6 +97,12 @@ class DailySuccessGuard:
     since，因此不会被当成今天已完成。
     """
 
+    # 跳过时直接等调度器的下一个触发点，不要 60 秒后重试。
+    # 否则 19:37 成功后，19:38 一直到 23:59 每分钟都会重试一次（日志刷屏），
+    # 跨过零点的瞬间 since 边界翻到「今天 19:00」，闸门重新放行，
+    # 于是在 00:00 白跑一整轮（实测 2026-12-02 00:00 发生过一次，27 分钟）。
+    skip_to_schedule = True
+
     def __init__(self, spec, cfg):
         self.since = str((spec or {}).get("since") or "00:00")
 

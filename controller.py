@@ -198,7 +198,11 @@ def _run_with_retry(task, ctx, stop_event):
 
 
 def run_task(task, cfg, state, stop_event):
-    """执行一个任务。返回 (是否真的执行了, 跳过原因)。
+    """执行一个任务。返回 (是否真的执行了, 跳过原因, 跳过后的重试方式)。
+
+    第三个元素只在未执行时有意义：
+      "retry"    → 60 秒后再试（资源紧张、维护窗、依赖未完成，属于临时状态）
+      "schedule" → 直接等调度器的下一个触发点（今日已成功，再试没有意义）
 
     执行阶段整体兜底：executor / hook / 插件抛出的任何未捕获异常都会转成
     exit_code=1，并照常写结束状态，避免单个任务的异常把主循环带崩（那会让
@@ -210,7 +214,7 @@ def run_task(task, cfg, state, stop_event):
 
     unmet = [dep for dep in task.depends_on if not _task_succeeded(state, dep)]
     if unmet:
-        return False, "依赖未完成：" + ", ".join(unmet)
+        return False, "依赖未完成：" + ", ".join(unmet), "retry"
 
     for guard in task.guards:
         try:
@@ -218,7 +222,8 @@ def run_task(task, cfg, state, stop_event):
         except Exception as exc:
             ok, reason = False, f"闸门异常：{exc}"
         if not ok:
-            return False, f"闸门 {getattr(guard, 'plugin_name', '?')}：{reason}"
+            policy = "schedule" if getattr(guard, "skip_to_schedule", False) else "retry"
+            return False, f"闸门 {getattr(guard, 'plugin_name', '?')}：{reason}", policy
 
     state.update(task.name, last_start=int(time.time()), last_skip_reason=None,
                  total_runs=previous["total_runs"] + 1)
@@ -249,7 +254,7 @@ def run_task(task, cfg, state, stop_event):
         consecutive_failures=failures,
         last_message=result.message or "",
     )
-    return True, ""
+    return True, "", "retry"
 
 
 # ---------------------------------------------------------------- 主循环
@@ -328,7 +333,7 @@ def loop(tasks, cfg, state, stop_event, reload_event):
             if lag > 3600:
                 log.warning("[%s] 已落后 %s，立即补跑一次", name, fmt_duration(lag))
 
-            executed, reason = run_task(task, cfg, state, stop_event)
+            executed, reason, retry = run_task(task, cfg, state, stop_event)
             if stop_event.is_set():
                 break
 
@@ -336,6 +341,12 @@ def loop(tasks, cfg, state, stop_event, reload_event):
                 nxt = task.schedule.next_run(now)
                 state.update(name, next_run_ts=nxt)
                 log.info("[%s] 下次运行：%s", name, fmt_ts(nxt))
+            elif retry == "schedule":
+                # 今日已成功之类的终态跳过：等下一个调度点，不要每分钟重试
+                nxt = task.schedule.next_run(now)
+                state.update(name, next_run_ts=nxt, last_skip_reason=reason)
+                log.info("[%s] 本轮跳过：%s（等下次调度 %s）",
+                         name, reason, fmt_ts(nxt))
             else:
                 state.update(name, next_run_ts=now + GUARD_RETRY_SECONDS,
                              last_skip_reason=reason)
@@ -418,7 +429,7 @@ def run_once_cli(tasks, cfg, state, name):
     if task is None:
         print(f"未知任务：{name}；可选：{', '.join(tasks)}")
         return 2
-    executed, reason = run_task(task, cfg, state, threading.Event())
+    executed, reason, _ = run_task(task, cfg, state, threading.Event())
     if not executed:
         log.warning("任务未执行：%s", reason)
         return 3

@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.dirname(HERE)
@@ -200,7 +201,7 @@ def test_custom_executor_via_config():
         "schedule": {"type": "interval", "minutes": 30},
     }, cfg)
     state = _temp_state()
-    executed, reason = controller.run_task(task, cfg, state, threading.Event())
+    executed, reason, _ = controller.run_task(task, cfg, state, threading.Event())
     assert executed is True, reason
     assert CountingExecutor.calls == 1
     assert state.task("custom")["last_exit_code"] == 0
@@ -215,9 +216,10 @@ def test_guard_blocks_and_records_reason():
         "guards": [{"type": "blocking_test", "reason": "内存不够"}],
     }, cfg)
     state = _temp_state()
-    executed, reason = controller.run_task(task, cfg, state, threading.Event())
+    executed, reason, retry = controller.run_task(task, cfg, state, threading.Event())
     assert executed is False
     assert "内存不够" in reason
+    assert retry == "retry", retry
 
 
 def test_retry():
@@ -228,7 +230,7 @@ def test_retry():
         "retry": {"max_attempts": 3, "delay_seconds": 0},
     }, cfg)
     state = _temp_state()
-    executed, _ = controller.run_task(task, cfg, state, threading.Event())
+    executed, _, _ = controller.run_task(task, cfg, state, threading.Event())
     assert executed is True
     assert state.task("retry")["last_exit_code"] == 0
     assert task.executor.calls == 3
@@ -242,11 +244,11 @@ def test_dependency_gate():
                                      "schedule": schedule, "depends_on": ["up"]}, cfg)
     state = _temp_state()
 
-    executed, reason = controller.run_task(downstream, cfg, state, threading.Event())
+    executed, reason, _ = controller.run_task(downstream, cfg, state, threading.Event())
     assert executed is False and "依赖未完成" in reason
 
     controller.run_task(upstream, cfg, state, threading.Event())
-    executed, reason = controller.run_task(downstream, cfg, state, threading.Event())
+    executed, reason, _ = controller.run_task(downstream, cfg, state, threading.Event())
     assert executed is True, reason
 
 
@@ -259,7 +261,7 @@ def test_exception_does_not_kill_controller():
     }, cfg)
     state = _temp_state()
 
-    executed, reason = controller.run_task(task, cfg, state, threading.Event())
+    executed, reason, _ = controller.run_task(task, cfg, state, threading.Event())
     assert executed is True, reason
 
     item = state.task("boom")
@@ -269,16 +271,35 @@ def test_exception_does_not_kill_controller():
     assert item["last_end"] is not None, "结束时间必须写入，否则调度会卡住"
 
     # 再来一次：控制器仍然可用，失败计数继续累加
-    executed, _ = controller.run_task(task, cfg, state, threading.Event())
+    executed, _, _ = controller.run_task(task, cfg, state, threading.Event())
     assert executed is True
     assert state.task("boom")["consecutive_failures"] == 2
+
+
+def test_daily_success_skips_to_schedule():
+    """今日已成功的终态跳过：策略是 schedule，避免每分钟重试跨过零点再白跑一轮。"""
+    cfg = {"_root": BASE, "resources": {}}
+    task = build_task("daily", {
+        "executor": {"type": "counting_test"},
+        "schedule": {"type": "cron", "expr": "10 19 * * *"},
+        "guards": [{"type": "daily_success", "since": "00:00"}],
+    }, cfg)
+    state = _temp_state()
+    state.update("daily", last_exit_code=0, last_end=int(time.time()))
+
+    CountingExecutor.calls = 0
+    executed, reason, retry = controller.run_task(task, cfg, state, threading.Event())
+    assert executed is False, reason
+    assert retry == "schedule", retry
+    assert CountingExecutor.calls == 0
 
 
 def main():
     tests = [test_registry_errors, test_cron, test_legacy_and_explicit_equivalent,
              test_dependency_cycle, test_custom_executor_via_config,
              test_guard_blocks_and_records_reason, test_retry, test_dependency_gate,
-             test_exception_does_not_kill_controller]
+             test_exception_does_not_kill_controller,
+             test_daily_success_skips_to_schedule]
     for fn in tests:
         fn()
         print(f"  PASS  {fn.__name__}")

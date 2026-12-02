@@ -57,7 +57,7 @@ error_rate_tracker = ErrorRateTracker(ERROR_TIME_WINDOW_SECONDS, ERROR_RATE_LIMI
 
 # 速率限制配置 - 基于实际API行为调整
 REQUESTS_PER_MINUTE = 5000  # 每分钟最大请求数
-batch_size = 500  # 每批请求保存一次数据
+batch_size = 100  # 每批请求保存一次数据；500 时峰值 RSS 会顶到 300MB 的 cgroup 上限
 
 # 令牌桶：每15分钟12000个令牌（约800请求/分钟），按状态码计费
 RATE_LIMIT_TOKENS = 12000
